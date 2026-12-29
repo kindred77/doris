@@ -1,6 +1,6 @@
 # Doris 性能优化候选与复现
 
-见[PR 1 本地归并优化](pr1-local-merge.md)、[原始 ABBA 记录](original-abba.txt)和[补测数据](measurements.csv)。
+见[PR 1 本地归并优化](pr1-local-merge.md)、[PR 2 TopN 排序算法选择](pr2-topn-sort-algorithm-sel.md)、[原始 ABBA 记录](original-abba.txt)和[补测数据](measurements.csv)。
 2026-12-29，基于 [热测报告](../vs_duckdb/docs/report.md) 和本次 Doris 单引擎对照。优先考虑能在内表复现、能隔离变量、能在上游提供回归用例的改动。当前最适合先报 issue 的是大 TopN 的本地归并。
 
 ## 1. 大 TopN 下的本地归并并行度
