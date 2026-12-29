@@ -16,7 +16,7 @@
 | 5 万至不足 2000 万 | [Full Sort](../../be/src/exec/sort/sorter.cpp#L279) | 缓冲多个输入块后排序，支持落盘，部分路径也可裁剪候选 |
 | 至少 2000 万 | [TopN Sort](../../be/src/exec/sort/topn_sorter.cpp#L42) | 逐块排序，累计保留行数达到 K 后尝试整块淘汰，当前不支持落盘 |
 
-[已有内表实验](measurements.csv)使用 2500 万行、4 路并行、LIMIT 5。每种组合预热一次后测两轮，下表取中位数。
+[已有内表实验](../vs_duckdb/result/measurements.csv)使用 2500 万行、4 路并行、LIMIT 5。每种组合预热一次后测两轮，下表取中位数。
 
 | OFFSET | K | 自动算法 | 本地归并开 | 本地归并关 |
 |---:|---:|---|---:|---:|

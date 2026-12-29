@@ -8,7 +8,7 @@
 
 ## 复现与测量
 
-沿用 [README 中的内表](README.md)和 4 核、5 GiB 查询内存、8 GiB 进程组。关闭 Profile 和结果缓存，改变 parallel_pipeline_task_num 和 OFFSET，保持 LIMIT 5。各组先开、关各预热一次，再按开关关开测量。下表取每种模式两次正式计时的中位数。36 个 ID 均通过缓存审计，同组返回值逐行一致，没有 spill 或温控暂停。[原始 CSV](measurements.csv) 中 iteration 0、1 为预热。
+沿用 [README 中的内表](README.md)和 4 核、5 GiB 查询内存、8 GiB 进程组。关闭 Profile 和结果缓存，改变 parallel_pipeline_task_num 和 OFFSET，保持 LIMIT 5。各组先开、关各预热一次，再按开关关开测量。下表取每种模式两次正式计时的中位数。36 个 ID 均通过缓存审计，同组返回值逐行一致，没有 spill 或温控暂停。[原始 CSV](../vs_duckdb/result/measurements.csv) 中 iteration 0、1 为预热。
 
 | 并行度 | OFFSET | 实际计划算法 | 开启 ms | 关闭 ms | 开 / 关 |
 |---:|---:|---|---:|---:|---:|
@@ -21,7 +21,7 @@
 
 最后两行的本地保留上限分别为 19,999,995 和 20,000,005。开启 spill 时 Full 分支优先走 SpillSortSourceOperator，即使实际没有写盘。不能把 6% 差距解释成本地归并收益。小 LIMIT 波动范围重叠，暂不改动。
 
-本机先按 [复测说明](../vs_duckdb/docs/reproduce.md)启动已有测试副本。在 vs_duckdb 下使用 PYTHONPATH=scripts python3 ../pr_20261229/run_probe.py 执行探针，依赖本机已有的测试库。历史计划和审计在 result/runs/mergecheck。复跑前另存该目录，探针会覆盖同名文件。正式 PR 测试需另加内表自包含回归用例。
+本机先按 [复测说明](../vs_duckdb/docs/reproduce.md)启动已有测试副本。在 `vs_duckdb` 下运行 `python3 scripts/run_probe.py` 执行探针，依赖本机已有的测试库。历史计划和审计在 result/runs/mergecheck。复跑前另存该目录，探针会覆盖同名文件。正式 PR 测试需另加内表自包含回归用例。
 
 ## 调用链与证据
 

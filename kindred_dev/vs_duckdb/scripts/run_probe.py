@@ -1,4 +1,4 @@
-"""Run inside vs_duckdb with PYTHONPATH=scripts against the private test cluster."""
+"""Run inside vs_duckdb with python3 scripts/run_probe.py against the private test cluster."""
 
 import json
 import time
