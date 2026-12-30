@@ -1,8 +1,8 @@
-# PR 2 · TopN 排序算法选择
+# PR 2 · 大 TopN 的路内归并与 BE 自适应 Run Size
 
-**候选标题**　`[opt](sort) Improve TopN sort algorithm selection based on estimated input cardinality`
+**状态**　待 [PR 1 本地归并优化](pr1-local-merge.md) 完成后复测。先确认恢复并行后，单个 Task 的归并是否仍占用大量 CPU。只有调整有序段（Run）大小带来稳定的净收益，才考虑合并 FULL_SORT 和 TOPN_SORT 的 BE 实现。
 
-**状态**　方案待验证，尚未修改内核。优先验证在候选集接近输入规模时，改用 Full Sort 能否稳定降低归并开销。与 [PR 1 本地归并优化](pr1-local-merge.md) 分开评估。
+PR 1 解决谁来执行归并。当前[主任务同步拉取各路数据](../../be/src/exec/operator/local_merge_sort_source_operator.cpp#L62)，把各路内部的归并工作集中到一个任务上。PR 2 关注每路要做多少工作。恢复并行可以缩短墙钟时间，即使各路合计的 CPU 消耗没有下降。两项优化的收益要分别测量。
 
 ## 问题与证据
 
@@ -31,35 +31,13 @@
 
 例如每路 625 万行、每块 4096 行时，逐块排序可能产生约 1526 个有序段。假设合并后每段 25 万行，则约为 25 段。这是示意计算，实际段数需要计数器验证。
 
-## 三个候选方案
+## 第一步 · 在 PR 1 完成后验证剩余收益
 
-### A. FE 按输入基数保守选择
+以包含 PR 1 的同一构建为基线，记录提交号。先在默认设置下复测历史用例，通过 Profile 检查各任务 CPU 分布、路内归并耗时和 Exchange 行数，确认 PR 1 在目标用例生效。关闭本地归并仅用于隔离变量，不能代替验证 PR 1。
 
-优先做最小实验。在当前会选择 TOPN_SORT 的分支中，仅当输入行数估计可靠且 K ≥ N 时尝试 FULL_SORT。保留强制算法、运行时谓词、无 LIMIT 及小 K 的原有优先级。统计缺失、估计失真或无法安全计算 K 时保持原策略。
+### 固定执行路径
 
-从 [PhysicalPlanTranslator](../../fe/fe-core/src/main/java/org/apache/doris/nereids/glue/translator/PhysicalPlanTranslator.java#L2682) 检查物理 TopN 子节点的统计信息，避免误用 LIMIT 裁剪后的输出行数。核对 setLimit、setOffset 等触发重算的时机及整数溢出处理。此方案不会覆盖上面 K 小于全局 N 的例子，适合作为基线。
-
-### B. 按单实例输入规模选择
-
-重点研究 R = K / (N / P)。若 N 和 P 的统计范围一致、分布较均匀且估计可靠，R ≥ 1 时尝试 FULL_SORT。上述例子 R 约为 3.36，能覆盖方案 A 漏掉的并行场景。首次实验只改变原 TOPN_SORT 分支。
-
-```text
-保留原有算法选择结果
-若用户强制指定算法，或原结果不是 TOPN_SORT，返回原结果
-若输入基数、实例数或分布估计不可靠，返回原结果
-若 K >= 估计每路输入行数，尝试 FULL_SORT
-否则返回原结果
-```
-
-P 需考虑 BE 分布、Fragment 实例数、Bucket、Gather 和 Local Exchange。不能直接套用会话并行度。先查 FE 在决策阶段能否取得可信的 P，若只能在调度后获得，则单独评估 BE 决策的可行性。数据倾斜时均值可能低估最重实例的负载。
-
-### C. BE 运行时自适应
-
-记录已接收行数、保留行数、淘汰块数、块大小、行宽、内存和有序段数量。评估在 TopNSorter 内合并若干小块再排序，降低归并路数。累计输入不足 K 时无法观察淘汰效果，不能据此永久切换策略。需要独立处理内存预留、状态切换和 spill，建议另案推进。
-
-## 验证计划
-
-复用 [PR 1 内表建表语句](README.md)。固定同一数据、SQL 和并行度，仅切换强制算法。先禁用本地归并和缓存，分开测试允许与禁止 spill 的场景。关闭 spill 时先确认内存余量。
+复用[内表建表语句](README.md)。确认内存充足后，关闭本地归并和 spill，让两种算法使用相同的普通 Sort Source。固定同一条 SQL，仅切换强制算法。先用 EXPLAIN 和 Profile 核对实际算法、源算子及并行度。
 
 ```sql
 SET enable_local_merge_sort = false;
@@ -67,7 +45,7 @@ SET enable_sql_cache = false;
 SET enable_query_cache = false;
 SET enable_condition_cache = false;
 SET parallel_pipeline_task_num = 4;
-SET enable_spill = true;
+SET enable_spill = false;
 
 SET force_sort_algorithm = 'full';
 SELECT id FROM t ORDER BY k, id LIMIT 5 OFFSET 21000000;
@@ -76,10 +54,29 @@ SELECT id FROM t ORDER BY k, id LIMIT 5 OFFSET 21000000;
 SET force_sort_algorithm = '';
 ```
 
-- 首轮固定 N 为 2500 万，P 取 1、2、4，围绕 2000 万阈值与 2100 万候选数对照。逐组核实 EXPLAIN 和实际算子。两端分别预热，按 ABBA、BAAB 测量，校验结果和缓存审计。
-- 覆盖 N 为 5000 万、1 亿，K 为 100 万、500 万、1000 万、2000 万、2400 万。选择代表性组合，加入无 OFFSET 的大 LIMIT、小 K 和倾斜分布。
-- 扩展至整数、浮点、字符串、单列与多列、宽窄行、随机、有序、逆序和重复键。覆盖未知统计、NULL、空输入、极大 OFFSET 和溢出边界。
-- 记录墙钟、CPU、峰值内存、局部排序、合块、归并时间、有序段数、淘汰块数及 spill 字节。Profile 诊断与正式计时分离，缺少的计数器按需补充。
-- 在默认本地归并设置下复验，并核查多 BE 行为、内存回退及上游重复工作。若固定路径后收益不稳定，优先处理 PR 1，暂缓修改 FE 规则。
+### 区分算法差异和 Run Size 收益
 
-**决策原则**　先找到可重复的性能交叉点，再决定采用 A 或 B。保留统计不可靠时的回退路径，避免仅平移 2000 万阈值或引入未经验证的固定比例。
+1. 固定 2500 万行，P 取 1、2、4。分别对历史两个 OFFSET 和 2100 万运行成对实验。每组预热后交替执行 ABBA、BAAB，报告中位数和轮次波动，校验结果一致且未命中缓存。正式计时与 Profile 采集分开。
+2. 固定 FULL_SORT，改变 [full_sort_max_buffered_bytes](../../fe/fe-core/src/main/java/org/apache/doris/qe/SessionVariable.java#L4655)，例如 16、32、64、128 MiB，以字节传参。记录实际 Run 大小和数量。[缓冲区达到阈值后还要判断剩余容量](../../be/src/exec/sort/sorter.cpp#L278)，配置值不能直接当成 Run 大小。逐块排序另用 TOPN_SORT 测量。
+3. 按 Task 记录输入行数、行宽、生成和淘汰的 Run 数、最终归并路数、合块、局部排序及归并耗时。汇总查询墙钟时间、总 CPU、峰值内存和落盘字节。缺少的计数器按需补充。检查归并节省的 CPU 能否覆盖合块拷贝和局部排序的额外成本。
+4. 扩展至 5000 万和 1 亿行，覆盖小 K、深 OFFSET、无 OFFSET 的大 LIMIT、宽窄行、字符串和多列键、有序、随机及倾斜输入。最后恢复默认配置复测，单独报告启用 spill 后的执行路径和多 BE 结果。
+
+### 是否继续
+
+| PR 1 后的测量结果 | 决策 |
+|---|---|
+| 差距落在轮次波动内，或主要来自源算子、Exchange 等路径差异 | 暂停 PR 2，记录结果 |
+| 固定 Run 大小已能稳定改善目标场景，其他场景无明显回退 | 优先验证简单的固定策略，暂缓自适应 |
+| 不同场景下最优大小明显不同，且调整 Run 大小能重复降低总 CPU 或墙钟时间 | 进入 BE 原型验证，检查另一项指标、峰值内存和落盘开销 |
+
+## 第二步 · 收益成立后再统一 BE 实现
+
+[FullSorter](../../be/src/exec/sort/sorter.cpp#L330) 和 [TopNSorter](../../be/src/exec/sort/topn_sorter.cpp#L60) 已共用 `partial_sort()`、`MergeSorterState` 和最终归并逻辑。建议分两次改动，分别验证。
+
+**先抽取公共实现，保持行为不变。** 保留逐块直排和缓冲合块两种输入方式，共用局部排序、候选裁剪和归并逻辑。沿用 FE 枚举、Thrift 协议、强制算法及 HEAP_SORT 路径。保留 FULL_SORT 的无 LIMIT、内存预留、Spill 和 OFFSET 处理，维持 TOPN_SORT 的落盘限制。两种模式分别与重构前对照，确认结果、执行路径和性能一致。
+
+**再验证 BE 自适应 Run Size。** 每个 Task 根据实际 Block 字节数、行宽、保留的 Run 数、整段淘汰率和可用内存，在直排与实验标定的几个缓冲档位间选择。仅在 Run 边界调整后续输入，已有 Run 直接参与最终归并。累计候选不足 K 时无法判断剪枝效果，不能据此认定剪枝无效。放大缓冲前检查预留和排序临时空间，收益不明确时保持原策略。
+
+自动模式下先在内存 TopN 路径试验。强制算法保留为固定对照，不改变现有 Spill 算子选择。原先按全局 N 或每路 N/P 选择算法的方案仅作离线对照，不给 Nereids 增加物理计划候选。
+
+**验收**　以 PR 1 后的默认策略和最佳固定档位为对照，复跑上述矩阵。补测空输入、NULL、重复键、升降序、极大 OFFSET、无 LIMIT、强制算法及落盘回归。若自适应没有稳定的额外收益，保留更简单的实现。
