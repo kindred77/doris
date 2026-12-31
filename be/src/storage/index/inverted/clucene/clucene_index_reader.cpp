@@ -60,6 +60,7 @@
 #include "storage/index/inverted/common/inverted_index_query_type.h"
 #include "storage/index/inverted/common/single_flight.h"
 #include "storage/index/inverted/common/string_helper.h"
+#include "storage/index/inverted/in_list_experiment.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_query.h"
@@ -436,6 +437,121 @@ Status CluceneTextIndexReader::_run_leaf(const IndexQueryContextPtr& context,
                                      result));
     result->runOptimize();
     *out = std::move(result);
+    return Status::OK();
+}
+
+int in_list_test_mode(const IndexIterator* iterator) {
+    const auto ctx = iterator->get_context();
+    if (!ctx || !ctx->runtime_state) {
+        return 0;
+    }
+    // Experimental tag in deprecated TQueryOptions field 53. Ignore legacy thresholds.
+    constexpr int tag = -0x494e0000;
+    const auto& options = ctx->runtime_state->query_options();
+    const auto value = options.partitioned_hash_join_rows_threshold;
+    return options.__isset.partitioned_hash_join_rows_threshold && value > tag && value <= tag + 4
+                   ? value - tag
+                   : 0;
+}
+
+Status evaluate_sorted_in(IndexIterator* iterator, const IndexFieldNameAndTypePair& column,
+                          const std::vector<std::string>& terms, uint32_t rows, int mode,
+                          roaring::Roaring& matches, bool& handled) {
+    handled = false;
+    auto* inv = dynamic_cast<InvertedIndexIterator*>(iterator);
+    const auto ctx = iterator->get_context();
+    if (!inv || !ctx || !ctx->runtime_state || !ctx->stats || ctx->collection_similarity ||
+        ctx->count_on_index_fastpath) {
+        return Status::OK();
+    }
+    constexpr auto equal = InvertedIndexQueryType::EQUAL_QUERY;
+    auto reader = DORIS_TRY(inv->select_best_reader(column.second, equal, "", ""));
+    auto* clucene = dynamic_cast<StringTypeInvertedIndexReader*>(reader.get());
+    if (!clucene) {
+        return Status::OK();
+    }
+    handled = true;
+    if (mode == 1) {
+        // Sorted input with the original scalar lookup.
+        for (const auto& value : terms) {
+            InvertedIndexParam param;
+            param.column_name = column.first;
+            param.column_type = column.second;
+            param.query_type = equal;
+            param.query_value = Field::create_field<TYPE_STRING>(std::string(value));
+            param.num_rows = rows;
+            param.roaring = std::make_shared<roaring::Roaring>();
+            RETURN_IF_ERROR(inv->read_from_index(&param));
+            matches |= *param.roaring;
+        }
+        return Status::OK();
+    }
+
+    return clucene->query_sorted_in(ctx, column.first, terms, mode, matches);
+}
+
+Status StringTypeInvertedIndexReader::query_sorted_in(const IndexQueryContextPtr& ctx,
+                                                      const std::string& column_name,
+                                                      const std::vector<std::string>& terms,
+                                                      int mode, roaring::Roaring& matches) {
+    DBUG_EXECUTE_IF("return_inverted_index_bypass", {
+        return Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>("inverted index bypass");
+    });
+    auto* state = ctx->runtime_state;
+    std::unique_ptr<OpenedIndex> index;
+    TermDocsPtr docs;
+    std::wstring field;
+    KeywordBatch batch;
+    batch.file_key = _index_file_reader->get_index_file_cache_key(&_index_meta);
+    if (mode >= 3) {
+        field = StringUtil::string_to_wstring(column_name);
+        batch.collect = [&](OpenedIndex& opened, const std::string& term,
+                            std::shared_ptr<roaring::Roaring>* out) -> Status {
+            SCOPED_RAW_TIMER(&ctx->stats->inverted_index_searcher_search_timer);
+            auto* reader = static_cast<CluceneOpenedIndex&>(opened).searcher->getReader();
+            if (state->query_options().inverted_index_compatible_read) {
+                reader->setCompatibleRead(true);
+            }
+            auto result = std::make_shared<roaring::Roaring>();
+            index_query::RoaringDocIdSink sink(*result);
+            {
+                SCOPED_RAW_TIMER(&ctx->stats->inverted_index_searcher_search_exec_timer);
+                RETURN_IF_ERROR(collect_clucene_terms(reader, field, ctx->io_ctx,
+                                                      std::span(&term, 1), sink,
+                                                      mode == 4 ? &docs : nullptr));
+            }
+            result->runOptimize();
+            *out = std::move(result);
+            return Status::OK();
+        };
+    }
+
+    auto lookup = [&](const std::string& value, std::shared_ptr<roaring::Roaring>& bits) -> Status {
+        SCOPED_RAW_TIMER(&ctx->stats->inverted_index_query_timer);
+        const LeafRequest request {.query_type = InvertedIndexQueryType::EQUAL_QUERY,
+                                   .longest_value_bytes = value.size(),
+                                   .text = value};
+        bool count_shaped = false;
+        return _run_request(ctx, column_name, request, bits, &index, &count_shaped, &batch);
+    };
+
+    for (const auto& value : terms) {
+        RETURN_IF_CANCELLED(state);
+        std::shared_ptr<roaring::Roaring> bits;
+        if (state->query_options().enable_profile) {
+            InvertedIndexQueryStatistics stat;
+            {
+                SCOPED_RAW_TIMER(&stat.exec_time);
+                RETURN_IF_ERROR(lookup(value, bits));
+            }
+            stat.column_name = column_name;
+            stat.hit_rows = bits->cardinality();
+            ctx->stats->inverted_index_stats.stats.emplace_back(std::move(stat));
+        } else {
+            RETURN_IF_ERROR(lookup(value, bits));
+        }
+        matches |= *bits;
+    }
     return Status::OK();
 }
 

@@ -158,18 +158,24 @@ Status CluceneIndexSource::open_term(std::string_view term, bool positions, bool
     return Status::OK();
 }
 
-// Reads each term's documents straight into the sink, the whole reader at once. Every term opens
-// postings, possibly empty, as open_term does.
-Status CluceneIndexSource::collect_terms(std::span<const std::string> terms,
-                                         index_query::DocIdSink& sink, bool* any_present) {
+Status collect_clucene_terms(lucene::index::IndexReader* reader, const std::wstring& field,
+                             const io::IOContext* io_ctx, std::span<const std::string> terms,
+                             index_query::DocIdSink& sink, TermDocsPtr* reusable) {
+    if (reusable && std::string_view(reader->getObjectName()) != "SegmentReader") {
+        reusable = nullptr;
+    }
     try {
         DocRange range;
         for (const std::string& term : terms) {
             const std::wstring text = boost::locale::conv::utf_to_utf<wchar_t>(
                     term.data(), term.data() + term.size());
-            auto t = make_term_ptr(_field.c_str(), text.c_str());
+            auto t = make_term_ptr(field.c_str(), text.c_str());
             // Owned before the seek, which reads the dictionary and may throw.
-            auto docs = make_term_doc_ptr(_reader.get(), /*load_stats=*/false, _io_ctx);
+            TermDocsPtr local;
+            auto& docs = reusable ? *reusable : local;
+            if (!docs) {
+                docs = make_term_doc_ptr(reader, /*load_stats=*/false, io_ctx);
+            }
             docs->seek(t.get());
             // A block without documents only comes from a corrupt image and ends the term, as in
             // the postings cursor.
@@ -184,6 +190,14 @@ Status CluceneIndexSource::collect_terms(std::span<const std::string> terms,
     } catch (CLuceneError& e) {
         return clucene_error_status(e.what());
     }
+    return Status::OK();
+}
+
+// Reads each term's documents straight into the sink, the whole reader at once. Every term opens
+// postings, possibly empty, as open_term does.
+Status CluceneIndexSource::collect_terms(std::span<const std::string> terms,
+                                         index_query::DocIdSink& sink, bool* any_present) {
+    RETURN_IF_ERROR(collect_clucene_terms(_reader.get(), _field, _io_ctx, terms, sink, nullptr));
     if (any_present != nullptr) {
         *any_present = !terms.empty();
     }

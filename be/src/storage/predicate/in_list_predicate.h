@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <roaring/roaring.hh>
@@ -39,6 +40,7 @@
 #include "exprs/hybrid_set.h"
 #include "storage/index/bloom_filter/bloom_filter.h"
 #include "storage/index/inverted/common/inverted_index_cache.h" // IWYU pragma: keep
+#include "storage/index/inverted/in_list_experiment.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/olap_common.h"
 #include "storage/predicate/column_predicate.h"
@@ -106,6 +108,11 @@ public:
             // specialization; _values->find() dispatches to it via virtual call.
             _values = hybrid_set;
         }
+        if constexpr (PT == PredicateType::IN_LIST && (Type == TYPE_STRING || Type == TYPE_VARCHAR)) {
+            if (!is_opposite && _values->size() >= 2 && _values->size() <= 4096) {
+                _sorted_terms = std::make_shared<segment_v2::InListExperimentTerms>();
+            }
+        }
         HybridSetBase::IteratorBase* iter = _values->begin();
         while (iter->has_next()) {
             if constexpr (is_string_type(Type)) {
@@ -123,6 +130,7 @@ public:
     InListPredicateBase(const InListPredicateBase<Type, PT, N>& other, uint32_t col_id)
             : ColumnPredicate(other, col_id) {
         _values = other._values;
+        _sorted_terms = other._sorted_terms;
         _min_value = other._min_value;
         _max_value = other._max_value;
         DCHECK(_segment_id_to_value_in_dict_flags.empty());
@@ -158,28 +166,54 @@ public:
                     "in_list");
         }
         roaring::Roaring indices;
-        HybridSetBase::IteratorBase* iter = _values->begin();
-        while (iter->has_next()) {
-            Field field_value;
-            if constexpr (is_string_type(Type)) {
-                // HybridSet's iter->get_value() yields StringRef*, not std::string*.
-                const auto* ref = (const StringRef*)(iter->get_value());
-                field_value = Field::create_field<Type>(std::string(ref->data, ref->size));
-            } else {
-                const T* value = (const T*)(iter->get_value());
-                field_value = Field::create_field<Type>(*value);
+        bool handled = false;
+        if constexpr (PT == PredicateType::IN_LIST && (Type == TYPE_STRING || Type == TYPE_VARCHAR)) {
+            if (_sorted_terms && !_opposite && !is_runtime_filter()) {
+                const int mode = segment_v2::in_list_test_mode(iterator);
+                if (mode != 0) {
+                    // Clones share the terms, never the query mode or mutable cursors.
+                    std::call_once(_sorted_terms->once, [this] {
+                        std::vector<std::string> values;
+                        values.reserve(_values->size());
+                        auto* iter = _values->begin();
+                        while (iter->has_next()) {
+                            const auto* ref = static_cast<const StringRef*>(iter->get_value());
+                            values.emplace_back(ref->size ? ref->data : "", ref->size);
+                            iter->next();
+                        }
+                        std::sort(values.begin(), values.end());
+                        _sorted_terms->values = std::move(values);
+                    });
+                    RETURN_IF_ERROR(segment_v2::evaluate_sorted_in(
+                            iterator, name_with_type, _sorted_terms->values, num_rows, mode,
+                            indices, handled));
+                }
             }
-            InvertedIndexQueryType query_type = InvertedIndexQueryType::EQUAL_QUERY;
-            InvertedIndexParam param;
-            param.column_name = name_with_type.first;
-            param.column_type = name_with_type.second;
-            param.query_value = field_value;
-            param.query_type = query_type;
-            param.num_rows = num_rows;
-            param.roaring = std::make_shared<roaring::Roaring>();
-            RETURN_IF_ERROR(iterator->read_from_index(&param));
-            indices |= *param.roaring;
-            iter->next();
+        }
+        if (!handled) {
+            HybridSetBase::IteratorBase* iter = _values->begin();
+            while (iter->has_next()) {
+                Field field_value;
+                if constexpr (is_string_type(Type)) {
+                    // HybridSet's iter->get_value() yields StringRef*, not std::string*.
+                    const auto* ref = (const StringRef*)(iter->get_value());
+                    field_value = Field::create_field<Type>(std::string(ref->data, ref->size));
+                } else {
+                    const T* value = (const T*)(iter->get_value());
+                    field_value = Field::create_field<Type>(*value);
+                }
+                InvertedIndexQueryType query_type = InvertedIndexQueryType::EQUAL_QUERY;
+                InvertedIndexParam param;
+                param.column_name = name_with_type.first;
+                param.column_type = name_with_type.second;
+                param.query_value = field_value;
+                param.query_type = query_type;
+                param.num_rows = num_rows;
+                param.roaring = std::make_shared<roaring::Roaring>();
+                RETURN_IF_ERROR(iterator->read_from_index(&param));
+                indices |= *param.roaring;
+                iter->next();
+            }
         }
 
         // mask out null_bitmap, since NULL cmp VALUE will produce NULL
@@ -642,6 +676,7 @@ private:
     }
 
     std::shared_ptr<HybridSetBase> _values;
+    std::shared_ptr<segment_v2::InListExperimentTerms> _sorted_terms;
     mutable std::map<std::pair<RowsetId, uint32_t>, std::vector<UInt8>>
             _segment_id_to_value_in_dict_flags;
     T _min_value;

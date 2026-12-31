@@ -698,6 +698,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String INVERTED_INDEX_CONJUNCTION_OPT_THRESHOLD = "inverted_index_conjunction_opt_threshold";
     public static final String INVERTED_INDEX_MAX_EXPANSIONS = "inverted_index_max_expansions";
 
+    public static final String INVERTED_INDEX_IN_TEST_MODE = "inverted_index_in_test_mode";
+    // Experimental wire tag for deprecated TQueryOptions field 53. Keep in sync with BE.
+    private static final int IN_LIST_TEST_TAG = -0x494e0000;
     public static final String INVERTED_INDEX_SKIP_THRESHOLD = "inverted_index_skip_threshold";
     // compatible read for inverted index between x86 and arm,
     // used for cross-platform (x86/arm) inverted index compatibility
@@ -2981,6 +2984,19 @@ public class SessionVariable implements Serializable, Writable {
             description = "This parameter is used to limit the number of term expansions during a query,"
                     + " thereby controlling query performance")
     public int invertedIndexMaxExpansions = 50;
+
+    @VarAttrDef.VarAttr(name = INVERTED_INDEX_IN_TEST_MODE, flag = VarAttrDef.SESSION_ONLY,
+            needForward = true, checker = "checkInvertedIndexInTestMode",
+            description = {"字符串 IN 倒排实验模式，0 为原路径，1 到 4 为逐步优化",
+                    "String IN index experiment. 0 uses the original path, 1 to 4 enable incremental optimizations."})
+    public int invertedIndexInTestMode = 0;
+
+    public void checkInvertedIndexInTestMode(String value) {
+        int mode = Integer.parseInt(value);
+        if (mode < 0 || mode > 4) {
+            throw new InvalidParameterException(INVERTED_INDEX_IN_TEST_MODE + " must be between 0 and 4");
+        }
+    }
 
     @VarAttrDef.VarAttr(name = INVERTED_INDEX_SKIP_THRESHOLD,
             description = "In the inverted index,"
@@ -6129,6 +6145,9 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setSkipMissingVersion(skipMissingVersion);
 
+        if (invertedIndexInTestMode >= 1 && invertedIndexInTestMode <= 4) {
+            tResult.setPartitionedHashJoinRowsThreshold(IN_LIST_TEST_TAG + invertedIndexInTestMode);
+        }
         tResult.setInvertedIndexSkipThreshold(invertedIndexSkipThreshold);
 
         tResult.setInvertedIndexCompatibleRead(invertedIndexCompatibleRead);

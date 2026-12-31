@@ -95,6 +95,10 @@ public:
             bool column_is_array = false)
             : CluceneTextIndexReader(index_meta, index_file_reader, rows_of_segment,
                                      column_is_array) {}
+    Status query_sorted_in(const IndexQueryContextPtr& context, const std::string& column_name,
+                           const std::vector<std::string>& terms, int mode,
+                           roaring::Roaring& matches);
+
     ~StringTypeInvertedIndexReader() override = default;
 
     Status query(const IndexQueryContextPtr& context, const std::string& column_name,

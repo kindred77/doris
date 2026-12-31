@@ -419,7 +419,8 @@ Status TextIndexReader::_lower(const IndexQueryContextPtr& context, const LeafRe
 Status TextIndexReader::_run_request(const IndexQueryContextPtr& context,
                                      const std::string& column_name, const LeafRequest& request,
                                      std::shared_ptr<roaring::Roaring>& bit_map,
-                                     std::unique_ptr<OpenedIndex>* index, bool* count_shaped) {
+                                     std::unique_ptr<OpenedIndex>* index, bool* count_shaped,
+                                     const KeywordBatch* batch) {
     const InvertedIndexQueryType query_type = request.query_type;
     // Fresh per-search reply: only the query about to run decides whether its result is
     // candidate-restricted.
@@ -441,7 +442,8 @@ Status TextIndexReader::_run_request(const IndexQueryContextPtr& context,
     if (allow_result_cache &&
         (admission.coalesce ||
          context->runtime_state->query_options().enable_inverted_index_query_cache)) {
-        index_file_key = _index_file_reader->get_index_file_cache_key(&_index_meta);
+        index_file_key = batch ? batch->file_key
+                               : _index_file_reader->get_index_file_cache_key(&_index_meta);
         const int32_t max_expansions = index_query::max_expansions(*context);
         if (request.leaf != nullptr) {
             cache_key = {index_file_key, column_name, query_type,
@@ -470,8 +472,11 @@ Status TextIndexReader::_run_request(const IndexQueryContextPtr& context,
     if (lower && admission.plan_before_open) {
         RETURN_IF_ERROR(_lower(context, request, keyword, &lowered));
     }
-    if (Status status = _open_index(context, index, index_file_key); !status.ok()) {
-        return admission.open_failed == nullptr ? status : admission.open_failed(std::move(status));
+    if (!*index) {
+        if (Status status = _open_index(context, index, index_file_key); !status.ok()) {
+            return admission.open_failed == nullptr ? status
+                                                    : admission.open_failed(std::move(status));
+        }
     }
     if (admission.check_open != nullptr) {
         RETURN_IF_ERROR(admission.check_open(**index));
@@ -542,6 +547,11 @@ Status TextIndexReader::_run_request(const IndexQueryContextPtr& context,
             context->candidate_rows != nullptr && consumes_candidates(*leaf);
     if (coalesce && !consume_candidates) {
         RETURN_IF_ERROR(run_coalesced([&](std::shared_ptr<roaring::Roaring>* out) {
+            if (batch && batch->collect) {
+                if (const auto* term = single_exact_term(*leaf)) {
+                    return batch->collect(**index, *term, out);
+                }
+            }
             return _run_leaf(context, column_name, **index, *leaf, nullptr, false, out);
         }));
     } else {

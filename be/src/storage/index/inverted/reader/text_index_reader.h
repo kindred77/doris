@@ -95,11 +95,19 @@ protected:
     Status _execute(const IndexQueryContextPtr& context, const std::string& column_name,
                     const LeafRequest& request, std::shared_ptr<roaring::Roaring>& bit_map,
                     InvertedIndexQueryCacheHandle* null_bitmap_cache_handle);
+    // One keyword IN call. Only complete single-term results enter the shared cache.
+    struct KeywordBatch {
+        std::string file_key;
+        std::function<Status(OpenedIndex&, const std::string&, std::shared_ptr<roaring::Roaring>*)>
+                collect;
+    };
+
     // Answers `request` into `bit_map`; `index` keeps what it opened, and `count_shaped` tells
     // a count-only answer from row ids.
     Status _run_request(const IndexQueryContextPtr& context, const std::string& column_name,
                         const LeafRequest& request, std::shared_ptr<roaring::Roaring>& bit_map,
-                        std::unique_ptr<OpenedIndex>* index, bool* count_shaped);
+                        std::unique_ptr<OpenedIndex>* index, bool* count_shaped,
+                        const KeywordBatch* batch = nullptr);
     // Lowers the raw value of `request`, analyzed unless the index or the analyzer keeps it whole.
     Status _lower(const IndexQueryContextPtr& context, const LeafRequest& request, bool keyword,
                   index_query::logical::Node* out);

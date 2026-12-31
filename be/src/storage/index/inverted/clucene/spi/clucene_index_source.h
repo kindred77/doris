@@ -26,6 +26,7 @@
 
 #include "common/status.h"
 #include "core/custom_allocator.h"
+#include "storage/index/index_common.h"
 #include "storage/index/inverted/query/spi/index_source.h"
 
 namespace lucene::index {
@@ -37,6 +38,11 @@ struct IOContext;
 }
 
 namespace doris::segment_v2 {
+
+// A reusable cursor must stay local to one reader, field and batch.
+Status collect_clucene_terms(lucene::index::IndexReader* reader, const std::wstring& field,
+                             const io::IOContext* io_ctx, std::span<const std::string> terms,
+                             index_query::DocIdSink& sink, TermDocsPtr* reusable);
 
 // A CLucene reader as the engine's source for one field, preserving its global document IDs.
 class CluceneIndexSource final : public index_query::IndexSource {
